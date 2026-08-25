@@ -127,6 +127,9 @@ class Truth:
         self.q_prev = 0.0
         self.wob_ph = float(RNG.uniform(0, 2 * math.pi))
         self.dc_filt = self.tdir.copy()
+        # the AP's achieved direction BEFORE the wander is added on top;
+        # keeping them separate is what makes the wander step-size free
+        self.tdir_trk = self.tdir.copy()
 
     def step(self, dt, thr_cmd, dir_cmd_body, n_eng):
         dc = np.asarray(dir_cmd_body, float)
@@ -137,27 +140,44 @@ class Truth:
             # develop tracking): the delay that compounds oscillation
             self.dc_filt += (dc - self.dc_filt) * (1 - math.exp(-dt / 0.35))
             dc = self.dc_filt / max(np.linalg.norm(self.dc_filt), 1e-9)
-            ang = math.degrees(math.acos(np.clip(self.tdir @ dc, -1, 1)))
+            ang = math.degrees(math.acos(np.clip(self.tdir_trk @ dc, -1, 1)))
             f = min(1.0, SLEW * dt / max(ang, 1e-6))
-            nd = self.tdir * (1 - f) + dc * f
-            self.tdir = nd / np.linalg.norm(nd)
+            nd = self.tdir_trk * (1 - f) + dc * f
+            self.tdir_trk = nd / np.linalg.norm(nd)
         # ATTITUDE HONESTY (the sim-vs-reality gap the user called out):
         # the real AP hunts around the commanded direction, worse with
         # dynamic pressure (aero-surface lag vs instant-torque model).
         # Slow directional wander, amplitude ~sqrt(q), capped 4 deg.
+        #
+        # STEP-SIZE BUG, FIXED 2026-08-26. This used to ADD the wander to
+        # tdir every step and re-normalise, which makes it an increment
+        # per STEP rather than a displacement -- so its real size scaled
+        # as 1/dt. Measured with a fixed command at q=90 kPa (_wobtest.py):
+        #     dt 0.090 s -> 10.4 deg     dt 0.045 s -> 21.2 deg
+        #     dt 0.020 s -> 119 deg      dt 0.010 s ->  96 deg
+        # against a stated amplitude of 4. That is what single-hot's
+        # "tiltQ 3.0 s" was: a 20.7 deg steady offset from a 4 deg model,
+        # with the guidance commanding 0.0 deg the whole time. Real
+        # telemetry has this vehicle at 1.9 deg mean attitude error and
+        # 1-3 deg on the trio, so the suite has been judging every
+        # high-q attitude verdict against 5-10x too much noise.
+        # The wander is now an exact rotation of the TRACKED direction by
+        # `wob`, so the off-command angle is `wob` at any step size.
         self.wob_ph += 2 * math.pi * 0.7 * dt
         wob = min(math.radians(4.0),
                   2.6e-4 * math.sqrt(max(self.q_prev, 0.0)))
         if wob > 1e-5:
             ref = np.array([0.0, 1.0, 0.0])
-            if abs(self.tdir @ ref) > 0.9:
+            if abs(self.tdir_trk @ ref) > 0.9:
                 ref = np.array([0.0, 0.0, 1.0])
-            e1 = np.cross(self.tdir, ref)
+            e1 = np.cross(self.tdir_trk, ref)
             e1 /= np.linalg.norm(e1)
-            e2 = np.cross(self.tdir, e1)
-            nd = self.tdir + (e1 * math.cos(self.wob_ph) +
-                              e2 * math.sin(self.wob_ph)) * wob
+            e2 = np.cross(self.tdir_trk, e1)
+            nd = self.tdir_trk * math.cos(wob) +                 (e1 * math.cos(self.wob_ph) +
+                 e2 * math.sin(self.wob_ph)) * math.sin(wob)
             self.tdir = nd / np.linalg.norm(nd)
+        else:
+            self.tdir = self.tdir_trk.copy()
         self.thr += (thr_cmd - self.thr) * (1 - math.exp(-dt / SPOOL))
 
         r = np.linalg.norm(self.p)
