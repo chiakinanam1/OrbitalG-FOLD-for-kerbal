@@ -13,11 +13,12 @@ what one engine can give, it temporarily re-lights the pair.
 """
 
 import math
+import os
 import sys
 
 import numpy as np
 
-sys.path.insert(0, r'D:\newwwprj\ksp_booster')
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import guidance as gd
 from gfold import GfoldGuidance
 
