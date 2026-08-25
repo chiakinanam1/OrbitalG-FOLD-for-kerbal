@@ -1,0 +1,12 @@
+# telemetry & logs (68 MB, regenerated every flight)
+*.log
+*.csv
+sim_run.log
+fly_console.log
+__pycache__/
+*.pyc
+venv/
+# one-off forensic scratch scripts
+_*.py
+# learned state (per-vehicle, not source)
+bc_calib.json
