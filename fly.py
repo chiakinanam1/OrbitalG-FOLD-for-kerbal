@@ -65,6 +65,8 @@ TRIM_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                          'aim_trim.json')
 TRIM_GAIN = 0.6                 # fraction of the observed miss taken out
 TRIM_LIMIT = 4500.0             # hard bound on the learned shift, metres
+TRIM_DEADBAND = 150.0           # measured terminal scatter; the learner
+                                # only chases the miss BEYOND this
 
 # ============================================================== configuration
 CFG = {
@@ -185,6 +187,14 @@ CFG = {
     'gfold_nodes': 30,
     'resolve_period': 1.6,            # s between MPC re-solves
 
+    # CONTACT ALTITUDE (measured 2026-08-26, flight 41 resting on the pad):
+    # the vessel reference point is the CENTRE OF MASS, and this booster is
+    # tall enough that a landed, motionless vehicle still reads 19.31 m.
+    # Guidance targeted 0 for the whole campaign -- i.e. it planned to reach
+    # zero velocity 19.3 m BELOW the ground, so at real contact it was still
+    # flying the plan's 19.3 m entry. Flight 41: plan said -11.5 m/s at 25 m,
+    # ~-10 at 19.3, and it touched down at -10.3. That is the whole vz gap.
+    'contact_alt': 19.3,
     'legs_alt': 420.0,
     'touch_speed_floor': 1.4,         # target contact speed, m/s
     'loop_hz': 22.0,          # REVERTED from 30 (user: restore the previous
@@ -2288,7 +2298,8 @@ class Mission:
                 break
             r, v, _, _ = self.state_enu()
             now = b.s_ut()
-            h = max(min(float(r[2]), float(b.s_alt())), 0.5)
+            h = max(min(float(r[2]), float(b.s_alt()))
+                    - CFG['contact_alt'], 0.5)
             g = self.local_g()
             m = b.s_mass()
             speed = float(np.linalg.norm(v))
@@ -2354,7 +2365,8 @@ class Mission:
                 def work():
                     try:
                         self.final_guid.solve_initial(
-                            snap_r, snap_v, snap_m, np.zeros(3),
+                            snap_r, snap_v, snap_m,
+                            np.array([0.0, 0.0, CFG['contact_alt']]),
                             np.array([0.0, 0.0, -1.3]), g_vec,
                             now=snap_t, coarse=4, refine=1)
                     finally:
@@ -2456,7 +2468,7 @@ class Mission:
                 # the mode): if single-engine arrest is no longer
                 # physically feasible, re-light the pair NOW and finish
                 # on the direct law's 3-engine arrest.
-                ref = self.final_guid.reference(now)
+                ref = self.final_guid.reference(now, alt=float(r[2]))
                 deficit = 99.0
                 if ref is not None:
                     deficit = vdown - max(-float(ref[1][2]), 0.0)
@@ -2479,7 +2491,8 @@ class Mission:
                 # tail's proven omega=0.32 (kp=w^2, kd=2w -- cannot
                 # overshoot, cannot pendulum); VERTICAL alone is tightened
                 # on top (flight 26 died of vertical deficit, not lateral)
-                cmd = self.final_guid.command(r, v, now, kp=0.10, kd=0.64)
+                cmd = self.final_guid.command(r, v, now, kp=0.10, kd=0.64,
+                                              alt=float(r[2]))
                 if cmd is not None and ref is not None:
                     cmd = np.asarray(cmd, dtype=float)
                     cmd[2] += (0.9 - 0.10) * \
@@ -2904,11 +2917,28 @@ class Mission:
             # gain on noise oscillates. The east error is a proven
             # systematic (3392/3328 m, 2 % apart); north has looked like
             # scatter, so it must earn its trim the same way.
-            east_now = float(r[0]) if abs(float(r[0])) > 150.0 else 0.0
-            north_now = float(r[1]) if abs(float(r[1])) > 150.0 else 0.0
+            # CHASE ONLY THE PART THAT EXCEEDS THE TERMINAL'S AUTHORITY.
+            # The 150 m figure is not a threshold, it is a measurement of
+            # this vehicle's own terminal scatter -- inside it the miss is
+            # noise, not trajectory bias. Subtracting it (rather than
+            # gating on it) does two things: a 3 km systematic still gets
+            # ~0.57 effective gain, while a 300 m residual gets 0.30, and
+            # the correction goes to zero CONTINUOUSLY at the edge instead
+            # of jumping to 90 m the instant the miss crosses 150.
+            # This matters right now: the contact-plane fix drops vz below
+            # the vz>8 contamination gate, so learning re-arms after being
+            # frozen at E-3000 since flight 33/34. The first clean sample
+            # in eight flights must not be taken at full gain.
+            def _excess(x):
+                x = float(x)
+                return 0.0 if abs(x) <= TRIM_DEADBAND else                     math.copysign(abs(x) - TRIM_DEADBAND, x)
+
+            east_now = _excess(r[0])
+            north_now = _excess(r[1])
             if east_now == 0.0 and north_now == 0.0:
-                log_line('aim trim held: both axes inside the 150 m '
-                         'deadband (converged)')
+                log_line(f'aim trim held: both axes inside the '
+                         f'{TRIM_DEADBAND:.0f} m terminal scatter band '
+                         f'(landed E{r[0]:+.0f}/N{r[1]:+.0f})')
                 return
             try:
                 with open(TRIM_PATH, 'r', encoding='utf-8') as fh:
@@ -2926,8 +2956,9 @@ class Mission:
                            'last_east': round(east_now, 1),
                            'last_north': round(north_now, 1)}, fh)
             log_line(f'aim trim learned: E{new_e:+.0f} N{new_n:+.0f} m '
-                     f'(was E{cur.get("east", 0.0):+.0f}, this flight '
-                     f'landed E{east_now:+.0f}/N{north_now:+.0f})')
+                     f'(was E{cur.get("east", 0.0):+.0f}; landed '
+                     f'E{float(r[0]):+.0f}/N{float(r[1]):+.0f}, chased '
+                     f'excess E{east_now:+.0f}/N{north_now:+.0f})')
         except Exception as exc:
             log_line(f'aim trim update failed ({exc})')
 

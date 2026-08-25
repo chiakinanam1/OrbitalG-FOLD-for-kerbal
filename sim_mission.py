@@ -264,7 +264,11 @@ def run(name, r0, v0, m0, bc_true, expect_miss, expect_single,
         r = pad.to_enu(pos)
         v = pad.vec_to_enu(vel_noisy)
         alt = float(r[2])
-        if alt <= 0.5 and phase != 'boostback':
+        # CONTACT PLANE (mirror fly.py): the real vessel reference is the
+        # centre of mass and reads 19.3 m when resting on the ground, so the
+        # sim must end the flight there too -- ending at 0 hid the entire vz
+        # gap by giving the vehicle 19 m of braking distance it never has.
+        if alt <= CFG['contact_alt'] + 0.5 and phase != 'boostback':
             break
         radar = max(alt, 0.5)
         speed = float(np.linalg.norm(v))
@@ -590,7 +594,10 @@ def run(name, r0, v0, m0, bc_true, expect_miss, expect_single,
                     n_land = 3
 
         elif phase == 'burn':
-            h = radar
+            # height above the CONTACT plane (mirror fly.py): the landing
+            # law must not count the 19.3 m of centre-of-mass offset as
+            # usable braking distance
+            h = max(radar - CFG['contact_alt'], 0.5)
             if truth.t - globals().get('_dbg_t', -9) > 2.0:
                 globals()['_dbg_t'] = truth.t
                 td = pad.vec_to_enu(truth.tdir)
@@ -618,7 +625,8 @@ def run(name, r0, v0, m0, bc_true, expect_miss, expect_single,
                 else:
                     fg_use = None
                 if fg_use is not None:
-                    sol = fg_use.solve_initial(r, v, m, np.zeros(3),
+                    sol = fg_use.solve_initial(
+                        r, v, m, np.array([0.0, 0.0, CFG['contact_alt']]),
                                                np.array([0.0, 0.0, -1.3]),
                                                np.array([0.0, 0.0, -g]),
                                                now=truth.t, coarse=4,
@@ -665,7 +673,7 @@ def run(name, r0, v0, m0, bc_true, expect_miss, expect_single,
             if fg_state == 'track':
                 # mirror fly.py: reference-RELATIVE escape (healthy fg
                 # rides the single-engine limit by design)
-                ref = fg_track.reference(truth.t)
+                ref = fg_track.reference(truth.t, alt=float(r[2]))
                 deficit = 99.0
                 if ref is not None:
                     deficit = vdown - max(-float(ref[1][2]), 0.0)
@@ -678,7 +686,8 @@ def run(name, r0, v0, m0, bc_true, expect_miss, expect_single,
                 # solve delay: commands only valid 0.4 s after solve time
                 cmd = None
                 if fg_state == 'track' and truth.t - fg_sol_at > 0.4:
-                    cmd = fg_track.command(r, v, truth.t, kp=0.10, kd=0.64)
+                    cmd = fg_track.command(r, v, truth.t, kp=0.10, kd=0.64,
+                                           alt=float(r[2]))
                     if cmd is not None and ref is not None:
                         cmd = np.asarray(cmd, float)
                         cmd[2] += (0.9 - 0.10) * \

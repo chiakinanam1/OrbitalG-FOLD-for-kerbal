@@ -342,10 +342,38 @@ class GfoldGuidance:
 
     # ------------------------------------------------------------ tracking
 
-    def reference(self, now):
-        """Interpolated (r*, v*, u*) at wall time ``now``. None when expired."""
+    def reference(self, now, alt=None):
+        """Interpolated (r*, v*, u*) along the plan. None when expired.
+
+        ALTITUDE-INDEXED when ``alt`` is given (flight 41). Indexing by wall
+        time assumes the vehicle is where the plan says at that instant, but
+        the plan is born stale: the state snapshot is taken, the SOCP solves
+        asynchronously for ~1 s, and the booster falls ~30 m in the meantime.
+        Flight 41 tracked its command to 0-1 deg the whole way and still
+        touched down at 10.3 m/s because it reached the ground 3.9 s BEFORE
+        the plan expected -- it was always lower than the reference, so the
+        commands it obeyed were the ones meant for a higher, slower vehicle.
+        Height is the honest independent variable for a landing: look up
+        where the plan wanted to BE at this altitude, not at this clock.
+        """
         if self.solution is None:
             return None
+        sol = self.solution
+        if alt is not None:
+            z = np.asarray(sol['r'])[:, 2]
+            # the plan descends, so z is monotonically decreasing: walk it
+            k = int(np.argmin(np.abs(z - alt)))
+            if 0 < k < len(z) - 1:
+                lo = k if z[k] >= alt else k - 1
+            else:
+                lo = max(0, min(k, len(z) - 2))
+            span = z[lo] - z[lo + 1]
+            f = 0.0 if abs(span) < 1e-9 else (z[lo] - alt) / span
+            f = float(min(max(f, 0.0), 1.0))
+            r = sol['r'][lo] * (1 - f) + sol['r'][lo + 1] * f
+            v = sol['v'][lo] * (1 - f) + sol['v'][lo + 1] * f
+            u = sol['u'][lo] * (1 - f) + sol['u'][lo + 1] * f
+            return r, v, u
         t = now - self.t_anchor
         sol = self.solution
         if t >= sol['tf']:
@@ -359,13 +387,14 @@ class GfoldGuidance:
         u = sol['u'][i] * (1 - f) + sol['u'][i + 1] * f
         return r, v, u
 
-    def command(self, r_now, v_now, now, kp=0.16, kd=0.9):
+    def command(self, r_now, v_now, now, kp=0.16, kd=0.9, alt=None):
         """Feedforward + PD tracking command: thrust acceleration vector (ENU).
 
         Falls back to None when the reference is exhausted (caller hands off
         to terminal guidance).
         """
-        ref = self.reference(now)
+        # altitude-indexed when the caller supplies it (see reference())
+        ref = self.reference(now, alt=alt)
         if ref is None:
             return None
         r_ref, v_ref, u_ref = ref
