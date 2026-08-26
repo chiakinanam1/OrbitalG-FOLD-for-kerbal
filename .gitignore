@@ -14,3 +14,12 @@ bc_calib.json
 # 本地临时文件
 .lastlog
 _*.patch
+
+# 内部工作笔记与本地状态,不发布
+LESSONS.md
+COORD_NOTE.md
+DESIGN.md
+*.bak
+_*.cs
+aim_trim.json
+milestone_*/
