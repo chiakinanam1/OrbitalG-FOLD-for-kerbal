@@ -10,3 +10,7 @@ venv/
 _*.py
 # learned state (per-vehicle, not source)
 bc_calib.json
+
+# 本地临时文件
+.lastlog
+_*.patch

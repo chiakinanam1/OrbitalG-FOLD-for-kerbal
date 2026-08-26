@@ -128,6 +128,21 @@ CFG = {
     'corridor_top': 60_000.0,         # start enforcing below this
     'corridor_margin': 0.90,          # usable fraction of 3-engine net decel
     'target_ignition_mass_t': 48.0,   # best-effort mass at landing ignition:
+                                      #   TRIED 56 AND REVERTED (2026-08-26).
+                                      #   The arithmetic looked right -- one
+                                      #   engine hovers 61.9 t at the measured
+                                      #   607 kN, the downshift gate binds at
+                                      #   58.3 t, so 48 seemed to be buying
+                                      #   margin the F9-rebuilt vehicle
+                                      #   already had, at 1 t burned per 1 t
+                                      #   shed. But the legacy full-fuel
+                                      #   cases genuinely need the depth: at
+                                      #   56 they arrived at the landing burn
+                                      #   at 71.7 t instead of ~58 and landed
+                                      #   1924/1963 m out against 1131/1166.
+                                      #   This number is load-bearing for the
+                                      #   heavy stacks; it does not move
+                                      #   without its own validated round.
                                       #   the entry burn keeps burning (above
                                       #   46 km, never below 300 m/s) to shed
                                       #   dead propellant toward this. True
@@ -1490,6 +1505,19 @@ class Mission:
         self._keel_on = False      # fresh flight: no stale actuator state
         self._att_deg = 0.0
         self._tumble_t0 = None
+        # TERMINAL STATE, CLEARED PER FLIGHT. This controller is resident
+        # and flies mission after mission in one process, so anything kept
+        # on self outlives the vehicle it was measured on. _legs is the
+        # dangerous one: it caches kRPC part handles, and a handle from the
+        # PREVIOUS booster must never be allowed to report contact for
+        # this one. The rest would silently mis-arm the alignment gate or
+        # swallow a diagnostic.
+        self._legs = None
+        self._vlat_best = None
+        self._vlat_best_t = None
+        self._align_gave_up = False
+        self._stuck_t = None
+        self._stuck_said = False
         entry_state = 'pending'    # pending -> burning -> done
         emergency = False
         mcc_on = False             # mid-course correction burn active
@@ -2300,6 +2328,29 @@ class Mission:
             now = b.s_ut()
             h = max(min(float(r[2]), float(b.s_alt()))
                     - CFG['contact_alt'], 0.5)
+            # WEIGHT ON LEGS BEATS ARITHMETIC. Everything else here is
+            # height derived from contact_alt, a single measured constant;
+            # the legs report the ground itself. Only consulted in the last
+            # few metres and below a sane sink rate, so a spurious read
+            # cannot cut the engines in flight -- and only as an EXTRA way
+            # to declare arrival, never as a way to keep flying.
+            if h < 12.0 and float(-v[2]) < 6.0:
+                if getattr(self, '_legs', None) is None:
+                    try:
+                        self._legs = list(b.vessel.parts.legs)
+                        log_line(f'landing legs: {len(self._legs)} found'
+                                 if self._legs else
+                                 'landing legs: none on this vehicle '
+                                 '(altitude is the only contact signal)')
+                    except Exception:
+                        self._legs = []
+                try:
+                    if any(L.is_grounded for L in self._legs):
+                        log_line(f'CONTACT: leg grounded at h={h:.2f} m, '
+                                 f'vz={v[2]:.2f} -- cutting thrust')
+                        break
+                except Exception:
+                    self._legs = []
             g = self.local_g()
             m = b.s_mass()
             speed = float(np.linalg.norm(v))
@@ -2746,22 +2797,62 @@ class Mission:
                 # single-engine locus slowed the 3-engine tail 4x); capped
                 # at 10 -- spool lag overshoots a faster catch into a hover
                 a_grp = f_group / m
-                # SMOOTH TERMINAL PROFILE (user contract: BOTH velocities
-                # ~0 at contact, no oscillation): one continuous taper to
-                # ~0.35 m/s at the deck -- the old four-threshold interlock
-                # stack was half the pendulum. ALIGNMENT GATE: while drift
-                # survives below 14 m, creep (still descending, no hover)
-                # until the lateral PD finishes, THEN commit the last
-                # metres.
+                # SMOOTH TERMINAL PROFILE: one continuous taper down to a
+                # REAL touchdown speed.
+                #
+                # THE HOVER, FIXED 2026-08-26 (flight 42). CFG says land at
+                # touch_speed_floor = 1.4 m/s; v_floor read it and then
+                # NOTHING used it -- the profile floored at a hardcoded
+                # 0.35. A landing profile whose floor is 0.35 m/s does not
+                # land, it ASYMPTOTES: the last 6 m take 17 s at 0.35, and
+                # flight 42 only achieved 0.20, so ~30 s of hanging over
+                # the deck burning propellant (752 -> 587 units of residual
+                # against flight 41). Contact at v_floor instead: the last
+                # 6 m take 4.3 s, and 1.4 m/s carries 1/54 the energy of
+                # the 10.3 m/s this vehicle survived on every flight of the
+                # campaign. There is no margin argument for 0.35.
                 v_tgt = gd.clamp(
                     math.sqrt(2.0 * max(0.85 * a_grp - g, 0.3) *
-                              max(h - 6.0, 0.0)), 0.35, 10.0)
-                v_tgt = min(v_tgt, max(0.38 * h, 0.35))
-                if h < 14.0 and vlat > 0.6:
-                    v_tgt = min(v_tgt, 0.5)
-                # continuity: never command speeding back up
-                v_tgt = min(v_tgt, vdown + 0.5)
-                v_tgt = max(v_tgt, 0.35)
+                              max(h - 6.0, 0.0)), v_floor, 10.0)
+                v_tgt = min(v_tgt, max(0.38 * h, v_floor))
+                # CONTINUITY: never step the commanded sink rate up by more
+                # than 0.5 m/s at once -- but never let that clamp pin the
+                # command near zero either. Reading vdown ~ 0 and therefore
+                # commanding ~ 0 is a fixed point: the vehicle hovers, so
+                # vdown stays 0, so the command stays 0. The floor breaks
+                # the fixed point while leaving the ramp intact for the
+                # fast arrivals it was written for.
+                v_tgt = min(v_tgt, max(vdown + 0.5, 0.6 * v_floor))
+                # ALIGNMENT GATE, WITH BOUNDED AUTHORITY. Slowing the sink
+                # to let the lateral PD finish is only worth doing while it
+                # IS finishing. Flight 42 deadlocked: the gate held at
+                # h<14 whenever vlat>0.6, the lateral loop sat in a limit
+                # cycle swinging 0 <-> 2.5 m/s every 4.5 s, so vlat was
+                # never below 0.6 for long and the gate never released.
+                # Waiting cost 1.8 t and bought nothing. So the gate now
+                # holds only while waiting is MEASURABLY paying: track the
+                # best vlat seen, and give up if it has not been beaten in
+                # 4 s (~1.3 lateral time constants at omega=0.32).
+                # Once given up, STAY given up for this flight: re-arming
+                # on a transient dip is how a gate becomes a dither source.
+                if self._align_gave_up:
+                    pass
+                elif h < 14.0 and vlat > 0.6:
+                    _vb = self._vlat_best
+                    if _vb is None or vlat < _vb - 0.05:
+                        self._vlat_best = vlat
+                        self._vlat_best_t = now
+                    if now - (self._vlat_best_t or now) < 4.0:
+                        v_tgt = min(v_tgt, 0.5 * v_floor)
+                    else:
+                        self._align_gave_up = True
+                        log_line(f'alignment gate released at h={h:.1f} m: '
+                                 f'vlat {vlat:.1f} m/s has not improved in '
+                                 f'4 s (limit cycle, not convergence) -- '
+                                 f'committing to contact')
+                else:
+                    self._vlat_best = vlat
+                    self._vlat_best_t = now
                 v_err = (-v_tgt) - float(v[2])
                 # brake demand capped at what the geometry needs (+30%):
                 # an uncapped P-brake overshoots through spool lag into a
@@ -2773,6 +2864,31 @@ class Mission:
                 acc_z = gd.clamp(g + 1.5 * v_err, 0.25 * g,
                                  min(0.98 * f_group / m,
                                      max(g + max(4.0, 1.3 * need), arrest)))
+                # STUCK-ABOVE-THE-DECK GUARD (flight 42). h is derived from
+                # ONE measured constant -- contact_alt, the resting
+                # centre-of-mass height. If the true contact plane differs
+                # by a metre (a different spot on the pad, legs compressed
+                # differently, terrain), the profile will happily hold
+                # station just above it and never arrive. The symptom is
+                # unambiguous and healthy flight cannot produce it: low,
+                # thrusting, COMMANDED to descend, and not descending.
+                # Answer with the smallest sufficient action -- demand a
+                # hair under hover, so it sinks at ~1.2 m/s^2 and the
+                # condition clears itself as soon as it is moving again.
+                if h < 10.0 and v_tgt > 0.2 and vdown < 0.25 * v_tgt:
+                    if getattr(self, '_stuck_t', None) is None:
+                        self._stuck_t = now
+                    elif now - self._stuck_t > 2.0:
+                        acc_z = min(acc_z, 0.88 * g)
+                        if not getattr(self, '_stuck_said', False):
+                            self._stuck_said = True
+                            log_line(
+                                f'STUCK above the deck at h={h:.1f} m '
+                                f'(vz={vdown:.2f} vs commanded {v_tgt:.2f} '
+                                f'for 2 s) -- contact plane is off, '
+                                f'demanding sub-hover thrust to arrive')
+                elif vdown > 0.6 * v_tgt:
+                    self._stuck_t = None
                 # braking-profile lateral: desired closing speed bounded by
                 # what the tilt authority can still kill before the pad -- a
                 # plain PD saturates into bang-bang and crossed the pad at

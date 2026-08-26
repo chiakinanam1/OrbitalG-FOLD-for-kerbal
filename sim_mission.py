@@ -273,6 +273,10 @@ def run(name, r0, v0, m0, bc_true, expect_miss, expect_single,
     last_thr_cmd = 0.0
     last_aim = np.array([0.0, 0.0, 1.0])
     max_powered_tilt_q = 0.0        # deg of tilt while thrusting at q>25kPa
+    vlat_best = vlat_best_t = None  # alignment-gate progress tracker
+    align_gave_up = False
+    stuck_t = None
+    stuck_said = False
     hover_time = 0.0
     events = []
 
@@ -839,16 +843,32 @@ def run(name, r0, v0, m0, bc_true, expect_miss, expect_single,
                 # slow second costs ~m*g/ve of propellant. Capped at 10:
                 # spool lag overshoots a faster catch into a hover bounce
                 a_grp = f_group / m
-                # mirror fly.py: smooth taper to ~0.35 at the deck +
-                # alignment gate (user contract: both velocities ~0)
+                # mirror fly.py: taper to a REAL contact speed (v_floor),
+                # not to an asymptote, + a TIME-BOUNDED alignment gate.
+                # Flight 42 hung ~30 s a couple of metres over the deck:
+                # the floor was a hardcoded 0.35 m/s (CFG's 1.4 was read
+                # into a variable nothing used) and the alignment gate held
+                # forever against a lateral limit cycle that never settled.
+                v_floor = CFG['touch_speed_floor']
                 v_tgt = gd.clamp(math.sqrt(2 * max(0.85 * a_grp - g, 0.3) *
                                            max(h - 6.0, 0.0)),
-                                 0.35, 10.0)
-                v_tgt = min(v_tgt, max(0.38 * h, 0.35))
-                if h < 14.0 and vlat > 0.6:
-                    v_tgt = min(v_tgt, 0.5)
-                v_tgt = min(v_tgt, max(vdown, 0.0) + 0.5)
-                v_tgt = max(v_tgt, 0.35)
+                                 v_floor, 10.0)
+                v_tgt = min(v_tgt, max(0.38 * h, v_floor))
+                v_tgt = min(v_tgt, max(max(vdown, 0.0) + 0.5,
+                                       0.6 * v_floor))
+                if align_gave_up:
+                    pass
+                elif h < 14.0 and vlat > 0.6:
+                    if vlat_best is None or vlat < vlat_best - 0.05:
+                        vlat_best, vlat_best_t = vlat, truth.t
+                    if truth.t - (vlat_best_t or truth.t) < 4.0:
+                        v_tgt = min(v_tgt, 0.5 * v_floor)
+                    else:
+                        align_gave_up = True
+                        ev(f'alignment gate released at h={h:.1f}: vlat '
+                           f'{vlat:.1f} not improving (limit cycle)')
+                else:
+                    vlat_best, vlat_best_t = vlat, truth.t
                 # brake demand capped at what the geometry actually needs
                 # (+30%): an uncapped P-brake overshoots through spool lag
                 # into a momentary full stop, a flat g+4 cap starved hot
@@ -858,6 +878,18 @@ def run(name, r0, v0, m0, bc_true, expect_miss, expect_single,
                                  0.25 * g,
                                  min(0.98 * f_group / m,
                                      max(g + max(4.0, 1.3 * need), arrest)))
+                # mirror fly.py: stuck-above-the-deck guard
+                if h < 10.0 and v_tgt > 0.2 and vdown < 0.25 * v_tgt:
+                    if stuck_t is None:
+                        stuck_t = truth.t
+                    elif truth.t - stuck_t > 2.0:
+                        acc_z = min(acc_z, 0.88 * g)
+                        if not stuck_said:
+                            stuck_said = True
+                            ev(f'STUCK above the deck at h={h:.1f} '
+                               f'(vz={vdown:.2f} vs cmd {v_tgt:.2f})')
+                elif vdown > 0.6 * v_tgt:
+                    stuck_t = None
                 # braking-profile lateral: desired speed bounded by what the
                 # tilt authority can still kill before the pad -- a plain PD
                 # saturates into bang-bang and overshoots at 60+ m/s
